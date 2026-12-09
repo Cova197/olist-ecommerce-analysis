@@ -1,0 +1,159 @@
+---
+title: "Rapport : Analyse business Olist — Performance des vendeurs"
+author: "Généré automatiquement"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+    mathjax: null
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+library(reticulate)
+use_python(normalizePath(file.path("..", ".venv", "Scripts", "python.exe")), required = TRUE)
+```
+
+## Résumé pour un lecteur pressé
+
+Troisième question business sur Olist : **le problème de retard/satisfaction
+est-il réparti uniformément, ou concentré chez certains vendeurs ?** Réponse :
+nettement concentré. Au niveau vendeur, la corrélation entre taux de retard
+et note moyenne est de **r ≈ -0,51** — parmi les 208 vendeurs à fort volume
+(≥ 100 commandes), les pires descendent à **2,27/5** (22,4% de retard) quand
+les meilleurs atteignent **4,64/5** (3% de retard).
+
+Tous les résultats ci-dessous sont **recalculés en direct** au moment du
+"knit", à partir de `notebooks/07_olist_seller_performance.ipynb`.
+
+---
+
+# Partie 1 — Méthodologie et reproduction live
+
+## 1.1 Cadrage de la question
+
+- Vendeur retenu si ≥ 30 commandes livrées (`delivered`), pour écarter les cas
+  trop marginaux.
+- Métriques par vendeur : volume de commandes, chiffre d'affaires, note
+  moyenne, taux de retard — mêmes définitions que les deux rapports
+  précédents, pour rester comparable.
+
+## 1.2 Métriques par vendeur
+
+```{python py-setup}
+import sys
+sys.path.append("..")
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from src.db import get_engine
+
+plt.style.use("seaborn-v0_8-whitegrid")
+sns.set_palette("Set2")
+
+engine = get_engine()
+
+sellers = pd.read_sql("""
+    SELECT
+        s.seller_id,
+        s.seller_state,
+        COUNT(DISTINCT oi.order_id) AS n_orders,
+        ROUND(SUM(oi.price)::numeric, 2) AS total_revenue,
+        ROUND(AVG(r.review_score)::numeric, 2) AS avg_review_score,
+        ROUND(100.0 * SUM(CASE WHEN o.order_delivered_customer_date > o.order_estimated_delivery_date
+                                THEN 1 ELSE 0 END) / COUNT(DISTINCT oi.order_id), 1) AS late_rate_pct
+    FROM order_items oi
+    JOIN sellers s ON s.seller_id = oi.seller_id
+    JOIN orders o ON o.order_id = oi.order_id
+    JOIN order_reviews r ON r.order_id = oi.order_id
+    WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+    GROUP BY s.seller_id, s.seller_state
+    HAVING COUNT(DISTINCT oi.order_id) >= 30
+    ORDER BY n_orders DESC;
+""", engine)
+
+print(f"{len(sellers)} vendeurs retenus")
+sellers.describe()
+```
+
+## 1.3 Visualisation — retard vs note, par vendeur
+
+```{python py-plot, fig.width=10, fig.height=7}
+corr = sellers["late_rate_pct"].corr(sellers["avg_review_score"])
+
+fig, ax = plt.subplots(figsize=(10, 7))
+ax.scatter(sellers["late_rate_pct"], sellers["avg_review_score"],
+           s=sellers["n_orders"] / 3, alpha=0.5, color="steelblue",
+           edgecolors="white", linewidth=0.5)
+
+sns.regplot(data=sellers, x="late_rate_pct", y="avg_review_score", ax=ax,
+            scatter=False, color="red", line_kws={"linewidth": 2})
+
+ax.set_xlabel("Taux de retard (%)", fontsize=12)
+ax.set_ylabel("Note moyenne", fontsize=12)
+ax.set_title(f"Note moyenne vs taux de retard par vendeur (r = {corr:.2f})\n"
+             "Taille du point = volume de commandes", fontsize=13, fontweight="bold")
+plt.tight_layout()
+fig
+```
+
+## 1.4 Vendeurs à fort volume (≥ 100 commandes) — les 5 pires et les 5 meilleurs
+
+```{python py-extremes}
+high_volume = sellers[sellers["n_orders"] >= 100].copy()
+print(f"{len(high_volume)} vendeurs a fort volume")
+
+print("\n--- 5 pires notes ---")
+print(high_volume.sort_values("avg_review_score").head(5).to_string(index=False))
+
+print("\n--- 5 meilleures notes ---")
+print(high_volume.sort_values("avg_review_score", ascending=False).head(5).to_string(index=False))
+```
+
+---
+
+# Partie 2 — Interprétation
+
+## 2.1 Ce que montrent les chiffres
+
+- **Corrélation négative claire** (r ≈ -0,51) entre taux de retard et note
+  moyenne, cette fois **agrégée par vendeur** — cohérent avec l'analyse au
+  niveau commande individuelle (rapport précédent), avec un signal encore
+  plus net puisque l'agrégation lisse une partie du bruit commande par
+  commande.
+- Parmi les vendeurs à fort volume, l'écart est spectaculaire : même échelle
+  de volume, résultat radicalement différent selon le vendeur — ce n'est
+  **pas** un problème uniformément réparti dans la marketplace.
+
+## 2.2 Implication business
+
+Contrairement à l'analyse par catégorie (qui pointe vers un facteur produit,
+difficile à changer rapidement), un problème **concentré chez des vendeurs
+identifiables** est directement actionnable : accompagnement logistique
+ciblé, voire retrait de la marketplace pour les cas les plus extrêmes — plus
+efficace qu'une action générique sur toute la plateforme.
+
+## 2.3 Limites
+
+- La note du vendeur mélange tous les facteurs d'insatisfaction possibles
+  (qualité produit, service client...), pas seulement le retard — un vendeur
+  avec un mauvais produit mais une livraison rapide serait mal noté sans que
+  ce soit un problème logistique.
+- Pas de contrôle par catégorie de produit vendue : certains vendeurs à
+  faible score vendent peut-être justement dans les catégories les plus
+  difficiles à livrer (meubles, hifi — cf. rapport sur les retards par
+  catégorie). Une régression multivariée (retard, catégorie, région) isolerait
+  mieux l'effet propre du vendeur.
+
+## 2.4 Prochaines étapes suggérées
+
+- Croiser performance vendeur × catégorie vendue, pour vérifier si les pires
+  vendeurs sont simplement concentrés sur les catégories déjà identifiées
+  comme à risque.
+- Analyse de la valeur des clients récurrents (dernière question business en
+  attente).

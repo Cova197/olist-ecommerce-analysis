@@ -1,0 +1,215 @@
+---
+title: "Rapport : mise en place de l'entraînement SQL / PostgreSQL (dataset Olist)"
+author: "Généré automatiquement"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+```{r load-env, include=FALSE}
+# Les identifiants sont lus depuis .env au moment du "knit" et ne sont
+# jamais affichés dans ce document (ni le mot de passe, ni sa longueur).
+env_lines <- readLines(".env")
+env_vars <- setNames(
+  sub("^[^=]+=", "", env_lines),
+  sub("=.*$", "", env_lines)
+)
+
+Sys.setenv(PGPASSWORD = env_vars["PGPASSWORD"])
+
+psql_query <- function(sql) {
+  system2(
+    "psql",
+    args = c("-U", env_vars["PGUSER"], "-h", env_vars["PGHOST"],
+              "-d", env_vars["PGDATABASE"], "-c", shQuote(sql)),
+    stdout = TRUE, stderr = TRUE
+  )
+}
+```
+
+## Résumé
+
+Ce document rend compte, de façon vérifiable, des actions effectuées pour
+mettre en place un environnement d'entraînement à l'analyse de données en
+SQL / PostgreSQL, en complément du travail déjà réalisé en Python. Toutes
+les preuves ci-dessous sont extraites en direct (système de fichiers, git,
+base de données PostgreSQL) au moment du "knit" — il ne s'agit pas d'un
+résumé statique.
+
+**Objectif** : disposer d'un jeu de données réel, à schéma relationnel
+multi-tables, pour pratiquer les jointures, agrégations et requêtes SQL en
+plus de l'environnement Python déjà en place.
+
+## 1. Recherche du dataset via l'API Kaggle
+
+La clé API Kaggle déjà configurée sur la machine (`~/.kaggle/credentials.json`)
+a été utilisée pour interroger en direct le catalogue Kaggle (`kaggle datasets
+list`), avec plusieurs recherches ciblées sur des jeux de données à schéma
+relationnel (multi-tables) : `relational database`, `e-commerce`, `instacart
+market basket`, `movielens`, `chinook`, `northwind`.
+
+Quatre candidats ont été retenus et proposés, du plus simple au plus complet :
+
+| Dataset | Référence Kaggle | Taille | Tables |
+|---|---|---|---|
+| Bike Store Relational Database | `dillonmyrick/bike-store-sample-database` | 94 Ko | schéma pédagogique simple |
+| Chinook Music Database | `jacopoferretti/chinook-music-database` | 147 Ko | référence classique SQL |
+| **Brazilian E-Commerce (Olist)** ✅ retenu | `olistbr/brazilian-ecommerce` | 44,7 Mo | 9 tables liées |
+| Instacart Market Basket | `yasserh/instacart-online-grocery-basket-analysis-dataset` | 207 Mo | 6 tables liées |
+
+Le dataset **Olist** a été choisi : données réelles (pas synthétiques), 9
+tables liées par clés étrangères, volume raisonnable pour PostgreSQL en
+local, et le plus utilisé sur Kaggle pour ce type d'exercice (600k+
+téléchargements).
+
+## 2. Téléchargement des données brutes
+
+Téléchargement via `kaggle datasets download -d olistbr/brazilian-ecommerce`
+et décompression dans `data/raw/olist_ecommerce/` (dossier exclu de git par
+`.gitignore`, seule la structure du projet est versionnée).
+
+### Preuve : fichiers réellement présents sur le disque
+
+```{r data-files, echo=FALSE, comment=""}
+files <- list.files("data/raw/olist_ecommerce", full.names = TRUE)
+info <- file.info(files)
+cat(sprintf("%-45s %8.2f Mo", basename(files), info$size / 1e6), sep = "\n")
+```
+
+## 3. Environnement PostgreSQL
+
+PostgreSQL 17 était déjà installé sur la machine mais non utilisé par le
+projet. Son service a été vérifié comme actif avant toute opération.
+
+### Preuve : service PostgreSQL et version
+
+```{r pg-service, echo=FALSE, comment=""}
+system("sc query postgresql-x64-17", intern = TRUE)
+```
+
+```{r pg-version, echo=FALSE, comment=""}
+psql_query("SELECT version();")
+```
+
+## 4. Sécurisation des identifiants de connexion
+
+Les paramètres de connexion (hôte, port, base, utilisateur, mot de passe)
+ont été placés dans un fichier `.env` à la racine du projet, **exclu de
+git**, plutôt que codés en dur dans les scripts. `.gitignore` a été mis à
+jour en conséquence.
+
+### Preuve : `.gitignore` actuel (le `.env` y figure)
+
+```{r gitignore-content, echo=FALSE, comment=""}
+cat(readLines(".gitignore"), sep = "\n")
+```
+
+### Preuve : le `.env` n'est pas suivi par git
+
+```{r env-not-tracked, echo=FALSE, comment=""}
+res <- system("git check-ignore -v .env", intern = TRUE)
+cat(if (length(res) > 0) paste("Ignoré par la règle :", res)
+    else "ATTENTION : non ignoré !")
+```
+
+## 5. Conception du schéma relationnel
+
+Les en-têtes des 9 fichiers CSV ont été inspectés pour concevoir un schéma
+avec clés primaires, clés étrangères et index sur les colonnes de jointure
+les plus utilisées. Deux choix ont été faits en réaction à de vrais
+problèmes de qualité de données détectés dans le fichier source (voir
+section 7) :
+
+- `order_reviews` : pas de clé primaire sur `review_id` (des doublons
+  existent dans les données réelles).
+- `products.product_category_name` : pas de contrainte de clé étrangère
+  vers la table de traduction (2 catégories et 610 produits n'y trouvent
+  pas de correspondance).
+
+### Preuve : script DDL exécuté (`scripts/olist_schema.sql`)
+
+```{r schema-sql, echo=FALSE, comment=""}
+cat(readLines("scripts/olist_schema.sql"), sep = "\n")
+```
+
+## 6. Chargement des données
+
+Le script `scripts/olist_load_data.py` (psycopg2 + `COPY`) crée le schéma
+puis charge chacun des 9 CSV dans sa table, dans un ordre respectant les
+contraintes de clé étrangère.
+
+### Preuve : nombre de lignes réellement présentes dans chaque table
+
+```{r row-counts, echo=FALSE, comment=""}
+psql_query("
+SELECT relname AS table_name, n_live_tup AS row_count
+FROM pg_stat_user_tables
+ORDER BY relname;
+")
+```
+
+## 7. Validation par une requête de jointure sur 4 tables
+
+Une requête joignant `order_reviews`, `orders`, `order_items`, `products`
+et `product_category_name_translation` a été exécutée pour vérifier que les
+clés étrangères sont exploitables de bout en bout.
+
+### Preuve : score moyen des avis par catégorie de produit (top 5)
+
+```{r sample-join, echo=FALSE, comment=""}
+psql_query("
+SELECT t.product_category_name_english, ROUND(AVG(r.review_score),2) AS avg_score, COUNT(*) AS n_reviews
+FROM order_reviews r
+JOIN orders o ON o.order_id = r.order_id
+JOIN order_items oi ON oi.order_id = o.order_id
+JOIN products p ON p.product_id = oi.product_id
+JOIN product_category_name_translation t ON t.product_category_name = p.product_category_name
+GROUP BY t.product_category_name_english
+ORDER BY n_reviews DESC
+LIMIT 5;
+")
+```
+
+### Preuve : anomalies de qualité de données mentionnées en section 5
+
+```{r data-quality, echo=FALSE, comment=""}
+psql_query("
+SELECT
+  (SELECT count(*) FROM order_reviews) AS total_reviews,
+  (SELECT count(DISTINCT review_id) FROM order_reviews) AS distinct_review_ids,
+  (SELECT count(*) FROM products WHERE product_category_name IS NULL) AS products_sans_categorie;
+")
+```
+
+## 8. Fichiers ajoutés ou modifiés dans le projet
+
+```{r git-status, echo=FALSE, comment=""}
+system("git status --short", intern = TRUE)
+```
+
+## 9. Dépendances Python ajoutées
+
+`psycopg2-binary` (pilote PostgreSQL) et `python-dotenv` (lecture du `.env`)
+ont été installés dans `.venv` et ajoutés à `requirements.txt`.
+
+```{r requirements-diff, echo=FALSE, comment=""}
+system("git diff --no-color -- requirements.txt", intern = TRUE)
+```
+
+## 10. Prochaines étapes possibles
+
+- Notebook/script d'exploration SQL progressif (jointures simples →
+  agrégations → sous-requêtes → fonctions de fenêtrage).
+- Comparaison de performance pandas vs SQL sur les mêmes questions
+  d'analyse (utile notamment sur `geolocation`, ~1M lignes).
+- Nettoyage des anomalies identifiées en section 7 (doublons de
+  `review_id`, catégories de produits manquantes) comme exercice de data
+  quality en SQL.

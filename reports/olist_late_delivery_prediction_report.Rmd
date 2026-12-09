@@ -1,0 +1,313 @@
+---
+title: "Rapport : Modèle prédictif Olist — Retard de livraison"
+author: "Généré automatiquement"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+    mathjax: null
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+library(reticulate)
+use_python(normalizePath(file.path("..", ".venv", "Scripts", "python.exe")), required = TRUE)
+```
+
+## Résumé pour un lecteur pressé
+
+Ce rapport clôt la série d'analyse Olist en transformant les constats
+descriptifs des 4 rapports précédents en un **modèle prédictif** : peut-on
+prédire, au moment de l'achat, qu'une commande risque d'arriver en retard ?
+Le meilleur modèle (Random Forest) atteint un **ROC-AUC de 0,748** — un
+signal réel, nettement au-dessus du hasard (0,5). Point méthodologique
+central : le seuil de décision par défaut (0,5) rend le modèle quasi inutile
+(1% de retards détectés), alors qu'un seuil ajusté (0,21) le rend exploitable
+(43% des retards détectés en flaguant 14% des commandes — une concentration
+~3x supérieure au hasard). Une recherche d'hyperparamètres a aussi été
+testée (§1.3bis) : elle a **dégradé** la performance plutôt que
+l'améliorer, un résultat instructif expliqué en détail plus bas.
+
+Tous les résultats ci-dessous sont **recalculés en direct** au moment du
+"knit", à partir de `notebooks/09_olist_late_delivery_prediction.ipynb`.
+
+---
+
+# Partie 1 — Méthodologie et reproduction live
+
+## 1.1 Décisions méthodologiques
+
+- **Pas de fuite d'information** : seules des variables connues *au moment
+  de l'achat* sont utilisées.
+- **Historique vendeur sans fuite** : le taux de retard passé d'un vendeur
+  est calculé uniquement sur ses commandes **strictement antérieures**
+  (fonction de fenêtrage SQL), jamais sur l'ensemble de ses commandes.
+- **Commandes à un seul vendeur** (98,7% du volume), pour des features
+  simples et interprétables.
+- **Split chronologique** (pas aléatoire) : train sur les commandes
+  anciennes, test sur les plus récentes — simule une vraie mise en
+  production.
+- **Variables numériques standardisées** avant la régression logistique.
+
+## 1.2 Extraction et préparation des données
+
+```{python py-setup}
+import sys
+sys.path.append("..")
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import precision_recall_curve, precision_score, recall_score, f1_score, confusion_matrix
+from src.db import get_engine
+from src.modeling import (
+    train_baseline_classifier, train_logistic_regression, train_random_forest_classifier,
+    evaluate_classification, classification_feature_importance_report,
+)
+
+plt.style.use("seaborn-v0_8-whitegrid")
+sns.set_palette("Set2")
+
+engine = get_engine()
+
+query = """
+WITH single_seller_orders AS (
+    SELECT order_id, MIN(seller_id) AS seller_id, COUNT(*) AS n_items,
+           SUM(price) AS total_price, SUM(freight_value) AS total_freight
+    FROM order_items
+    GROUP BY order_id
+    HAVING COUNT(DISTINCT seller_id) = 1
+),
+dominant_item AS (
+    SELECT DISTINCT ON (oi.order_id)
+        oi.order_id, p.product_category_name, p.product_weight_g
+    FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id
+    ORDER BY oi.order_id, oi.price DESC
+),
+base AS (
+    SELECT
+        o.order_id, o.order_purchase_timestamp, sso.seller_id,
+        c.customer_state, s.seller_state,
+        (o.order_delivered_customer_date > o.order_estimated_delivery_date) AS is_late,
+        EXTRACT(EPOCH FROM (o.order_estimated_delivery_date - o.order_purchase_timestamp)) / 86400 AS promised_days,
+        EXTRACT(EPOCH FROM (o.order_approved_at - o.order_purchase_timestamp)) / 3600 AS approval_delay_hours,
+        EXTRACT(DOW FROM o.order_purchase_timestamp) AS purchase_dow,
+        EXTRACT(MONTH FROM o.order_purchase_timestamp) AS purchase_month,
+        sso.n_items, sso.total_price, sso.total_freight,
+        di.product_category_name, di.product_weight_g
+    FROM orders o
+    JOIN single_seller_orders sso ON sso.order_id = o.order_id
+    JOIN customers c ON c.customer_id = o.customer_id
+    JOIN sellers s ON s.seller_id = sso.seller_id
+    JOIN dominant_item di ON di.order_id = o.order_id
+    WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      AND o.order_approved_at IS NOT NULL
+)
+SELECT *,
+    AVG(CASE WHEN is_late THEN 1.0 ELSE 0.0 END) OVER (
+        PARTITION BY seller_id ORDER BY order_purchase_timestamp
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS seller_prior_late_rate,
+    COUNT(*) OVER (
+        PARTITION BY seller_id ORDER BY order_purchase_timestamp
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS seller_prior_n_orders
+FROM base
+ORDER BY order_purchase_timestamp;
+"""
+
+df = pd.read_sql(query, engine)
+print(f"{len(df)} commandes, {df['is_late'].mean()*100:.1f}% en retard")
+
+global_late_rate = df["is_late"].mean()
+df["seller_is_new"] = df["seller_prior_n_orders"] == 0
+df["seller_prior_late_rate"] = df["seller_prior_late_rate"].fillna(global_late_rate)
+df["product_category_name"] = df["product_category_name"].fillna("inconnue")
+df["product_weight_g"] = df["product_weight_g"].fillna(df["product_weight_g"].median())
+
+numeric_cols = [
+    "promised_days", "approval_delay_hours", "purchase_dow", "purchase_month",
+    "n_items", "total_price", "total_freight", "product_weight_g",
+    "seller_prior_late_rate", "seller_prior_n_orders",
+]
+feature_cols = numeric_cols + ["seller_is_new", "customer_state", "seller_state", "product_category_name"]
+
+df_model = df[["order_purchase_timestamp", "is_late"] + feature_cols].copy()
+df_model = pd.get_dummies(df_model, columns=["customer_state", "seller_state", "product_category_name"], drop_first=True)
+df_model = df_model.sort_values("order_purchase_timestamp").reset_index(drop=True)
+
+split_idx = int(len(df_model) * 0.8)
+train = df_model.iloc[:split_idx]
+test = df_model.iloc[split_idx:]
+
+X_train = train.drop(columns=["order_purchase_timestamp", "is_late"]).copy()
+y_train = train["is_late"]
+X_test = test.drop(columns=["order_purchase_timestamp", "is_late"]).copy()
+y_test = test["is_late"]
+
+scaler = StandardScaler()
+X_train[numeric_cols] = scaler.fit_transform(X_train[numeric_cols])
+X_test[numeric_cols] = scaler.transform(X_test[numeric_cols])
+
+print(f"Train: {len(train)} ({train['order_purchase_timestamp'].min().date()} -> {train['order_purchase_timestamp'].max().date()}), retard {y_train.mean()*100:.1f}%")
+print(f"Test:  {len(test)} ({test['order_purchase_timestamp'].min().date()} -> {test['order_purchase_timestamp'].max().date()}), retard {y_test.mean()*100:.1f}%")
+```
+
+## 1.3 Entraînement et comparaison des modèles
+
+```{python py-train}
+baseline = train_baseline_classifier(X_train, y_train)
+log_reg = train_logistic_regression(X_train, y_train, class_weight="balanced")
+rf = train_random_forest_classifier(X_train, y_train, class_weight=None)
+
+models = {"Baseline": baseline, "Regression logistique (ponderee)": log_reg, "Random Forest": rf}
+
+results = []
+for name, model in models.items():
+    m = evaluate_classification(model, X_test, y_test, positive_label=True)
+    results.append({"model": name, **m})
+
+pd.DataFrame(results).set_index("model")[["roc_auc", "accuracy", "precision", "recall", "f1"]].round(3)
+```
+
+## 1.3bis Recherche d'hyperparamètres — tentée et rejetée
+
+Le Random Forest ci-dessus tourne avec des paramètres par défaut jamais
+réglés systématiquement. `tune_random_forest_classifier`
+(`RandomizedSearchCV`, validation croisée à 3 plis, optimisée sur le
+ROC-AUC) est testée ici avec deux grilles : une resserrée (par défaut), une
+élargie incluant des profondeurs proches du modèle non réglé.
+
+```{python py-tuning}
+from src.modeling import tune_random_forest_classifier
+
+rf_default_auc = evaluate_classification(rf, X_test, y_test, positive_label=True)["roc_auc"]
+
+search_narrow = tune_random_forest_classifier(X_train, y_train, class_weight=None, n_iter=15, cv=3)
+auc_narrow = evaluate_classification(search_narrow.best_estimator_, X_test, y_test, positive_label=True)["roc_auc"]
+
+search_wide = tune_random_forest_classifier(
+    X_train, y_train, class_weight=None, n_iter=10, cv=3,
+    param_distributions={"n_estimators": [200, 300], "max_depth": [None, 20, 30], "min_samples_leaf": [1, 2]},
+)
+auc_wide = evaluate_classification(search_wide.best_estimator_, X_test, y_test, positive_label=True)["roc_auc"]
+
+pd.DataFrame([
+    {"modele": "Random Forest (defaut)", "params": "n_estimators=200, max_depth=None", "roc_auc_test": rf_default_auc},
+    {"modele": "Random Forest (regle, grille resserree)", "params": str(search_narrow.best_params_), "roc_auc_test": auc_narrow},
+    {"modele": "Random Forest (regle, grille elargie)", "params": str(search_wide.best_params_), "roc_auc_test": auc_wide},
+]).round(4)
+```
+
+**Ce que ça révèle** : même avec une grille élargie, le modèle "réglé" par
+validation croisée classique reste en dessous du modèle non réglé. Cause
+probable : le K-fold standard mélange les commandes sans respecter leur
+ordre chronologique, alors que la performance logistique d'Olist évolue
+dans le temps (§1.2 : retard train 8,9% vs test 5,4%) — les paramètres qui
+optimisent le ROC-AUC moyen sur des plis mélangeant plusieurs périodes
+n'optimisent pas forcément la performance sur la période de test la plus
+récente. **Le modèle par défaut (`rf`) est conservé** pour la suite de ce
+rapport. Une validation croisée **temporelle** (`TimeSeriesSplit`) serait
+l'outil correct pour régler ce modèle — pas un `RandomizedSearchCV`
+standard.
+
+## 1.4 Choix du seuil de décision (Random Forest)
+
+```{python py-threshold}
+proba_rf = rf.predict_proba(X_test)[:, list(rf.classes_).index(True)]
+
+precisions, recalls, thresholds = precision_recall_curve(y_test, proba_rf)
+f1s = 2 * precisions * recalls / (precisions + recalls + 1e-9)
+best_threshold = round(thresholds[f1s[:-1].argmax()], 2)
+
+comparison = []
+for thresh in [0.5, 0.3, best_threshold]:
+    pred = (proba_rf >= thresh).astype(int)
+    comparison.append({
+        "seuil": thresh,
+        "precision": precision_score(y_test, pred, zero_division=0),
+        "recall": recall_score(y_test, pred, zero_division=0),
+        "f1": f1_score(y_test, pred, zero_division=0),
+        "pct_commandes_flaguees": 100 * pred.sum() / len(pred),
+    })
+
+pd.DataFrame(comparison).round(3)
+```
+
+```{python py-confusion}
+final_pred = (proba_rf >= best_threshold).astype(int)
+cm = confusion_matrix(y_test, final_pred, labels=[0, 1])
+pd.DataFrame(cm, index=["Reel: a temps", "Reel: en retard"], columns=["Predit: a temps", "Predit: en retard"])
+```
+
+## 1.5 Variables les plus prédictives
+
+```{python py-importance, fig.width=9, fig.height=6}
+importance = classification_feature_importance_report(rf, X_train.columns)
+top_features = importance.head(12).sort_values("importance")
+
+fig, ax = plt.subplots(figsize=(9, 6))
+ax.barh(top_features["feature"], top_features["importance"], color="steelblue")
+ax.set_xlabel("Importance (Random Forest)", fontsize=12)
+ax.set_title("Variables les plus predictives du retard de livraison", fontsize=13, fontweight="bold")
+plt.tight_layout()
+fig
+```
+
+---
+
+# Partie 2 — Interprétation
+
+## 2.1 Un signal réel, mais modeste
+
+ROC-AUC de 0,748 : nettement au-dessus du hasard (0,5), loin d'une
+prédiction parfaite (1,0). Le retard dépend de facteurs non capturés ici
+(aléas transporteur, météo, incidents ponctuels non enregistrés dans les
+données).
+
+## 2.2 Le seuil compte autant que le modèle
+
+Leçon méthodologique centrale de ce rapport : la **même** Random Forest
+passe de quasi inutile (seuil 0,5 → 0,9% de retards détectés) à exploitable
+(seuil 0,21 → 42,5% détectés) sans changer une seule ligne d'entraînement.
+Sur une classe déséquilibrée (~8% de retards), le seuil 0,5 par défaut n'a
+**aucune raison particulière** d'être le bon choix — il doit être choisi
+explicitement selon l'usage business visé (ici, en maximisant le F1 sur la
+courbe précision-rappel).
+
+## 2.3 Cohérence avec les rapports précédents
+
+Les variables dominantes (`promised_days`, `seller_prior_late_rate`,
+`approval_delay_hours`) confirment les constats descriptifs déjà établis —
+notamment le rapport "Performance vendeurs", qui montrait une forte
+hétérogénéité de retard selon le vendeur (r ≈ -0,51 avec la note client).
+Ce modèle formalise ce signal en prédiction exploitable.
+
+## 2.4 Usage business réaliste
+
+Un score de risque continu (`predict_proba`) pour prioriser une
+**surveillance renforcée** — 14% des commandes captant 43% des retards, une
+concentration ~3x supérieure au hasard. La precision (~16%) est trop faible
+pour un usage de blocage automatique : la majorité des commandes flaguées
+arriveront finalement à temps.
+
+## 2.5 Limites
+
+- Restreint aux commandes à un seul vendeur (98,7% du volume, pas 100%).
+- Écart notable entre le taux de retard train (8,9%) et test (5,4%) — la
+  performance logistique d'Olist n'est pas stable dans le temps, ce qui
+  limite la fiabilité du modèle pour prédire un futur plus lointain que la
+  période de test.
+- **Recherche d'hyperparamètres tentée et rejetée** (§1.3bis) : un
+  `RandomizedSearchCV` classique a dégradé le ROC-AUC au lieu de
+  l'améliorer, très probablement parce que la validation croisée standard
+  ignore la structure chronologique des données. Une validation croisée
+  **temporelle** (`TimeSeriesSplit`) reste l'étape naturelle suivante — un
+  seul split train/test chronologique est utilisé pour l'évaluation finale.

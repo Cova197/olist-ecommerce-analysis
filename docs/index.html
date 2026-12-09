@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Olist E-commerce Analysis: Reports</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; color: #1f2933; line-height: 1.55; }
+  h1 { font-size: 1.7rem; margin-bottom: 4px; }
+  .sub { color: #52606d; margin-top: 0; }
+  ol { padding-left: 1.2rem; }
+  li { margin: 14px 0; }
+  a { color: #1d4ed8; font-weight: 600; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .finding { display: block; color: #52606d; font-size: 0.95rem; }
+  .note { margin-top: 32px; font-size: 0.9rem; color: #52606d; }
+</style>
+</head>
+<body>
+<h1>Olist E-commerce Analysis</h1>
+<p class="sub">SQL (PostgreSQL) · Python · statistics · machine learning, on ~100,000 real orders. Reports are written in French.</p>
+<ol>
+  <li><a href="olist_sql_setup_report.html">Database setup</a>
+    <span class="finding">9-table relational schema, data-quality issues found and handled before loading.</span></li>
+  <li><a href="sql_exploration_report.html">SQL exploration</a>
+    <span class="finding">Joins, window functions, CTEs, indexing (4.6× faster query with an index).</span></li>
+  <li><a href="olist_business_analysis_report.html">Late deliveries by product category</a>
+    <span class="finding">8.1% of orders are late; bulky or fragile categories reach up to 2× that rate.</span></li>
+  <li><a href="olist_delay_vs_satisfaction_report.html">Delivery delay vs. customer satisfaction</a>
+    <span class="finding">46.2% of late orders get a 1-star review vs. 6.6% of on-time orders (Mann-Whitney, p &lt; 0.001).</span></li>
+  <li><a href="olist_seller_performance_report.html">Seller performance</a>
+    <span class="finding">Problems are concentrated in specific sellers (r ≈ −0.51 between late rate and rating).</span></li>
+  <li><a href="olist_repeat_customer_value_report.html">Repeat customer value</a>
+    <span class="finding">The 80/20 rule does not hold: 3% repeat customers, 5.6% of revenue.</span></li>
+  <li><a href="olist_late_delivery_prediction_report.html">Predicting late deliveries at purchase time</a>
+    <span class="finding">Random Forest, ROC-AUC 0.748: catches 42.5% of late orders while flagging only 14.3% of orders.</span></li>
+</ol>
+<p class="note">Source code: notebooks, SQL schema and Python modules in the repository.</p>
+</body>
+</html>

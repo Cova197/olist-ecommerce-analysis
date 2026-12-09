@@ -1,0 +1,375 @@
+---
+title: "Rapport : Exploration SQL progressive (dataset Olist)"
+author: "Généré automatiquement"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+    mathjax: null
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+library(reticulate)
+use_python(normalizePath(file.path("..", ".venv", "Scripts", "python.exe")), required = TRUE)
+```
+
+## Résumé pour un lecteur pressé
+
+`notebooks/04_sql_exploration.ipynb` pratique le SQL de façon progressive sur le
+dataset réel **Olist** (e-commerce brésilien, 9 tables liées) via PostgreSQL,
+en partant de simples filtres jusqu'à la logique conditionnelle (`CASE WHEN`).
+Chaque requête est exécutée avec `pd.read_sql` à travers le moteur SQLAlchemy
+défini dans `src/db.py`. Les résultats ci-dessous sont **recalculés en direct**
+au moment du "knit" — ce ne sont pas des captures figées.
+
+**11 sections couvertes** : SELECT/WHERE → JOIN à 2 tables → JOIN multi-tables →
+HAVING → sous-requêtes → fonctions de fenêtrage → CTE → CASE WHEN → index &
+performance → vues & UNION → bonus pandas vs SQL.
+
+---
+
+# Partie 1 — Ce qui a été fait
+
+## 1.1 Fichiers concernés
+
+- `notebooks/04_sql_exploration.ipynb` — 32 cellules, exécuté de bout en bout
+- `src/db.py` — `get_engine()`, connexion SQLAlchemy vers PostgreSQL (identifiants
+  lus depuis `.env`, jamais affichés)
+
+## 1.2 Reproduction live des requêtes clés
+
+```{python py-setup}
+import sys
+sys.path.append("..")
+
+import pandas as pd
+from src.db import get_engine
+
+engine = get_engine()
+```
+
+### 1. SELECT & WHERE — commandes annulées
+
+```{python q1}
+pd.read_sql("""
+    SELECT order_id, order_status, order_purchase_timestamp
+    FROM orders
+    WHERE order_status = 'canceled'
+    ORDER BY order_purchase_timestamp DESC
+    LIMIT 5;
+""", engine)
+```
+
+### 2. JOIN à 2 tables — commandes par état du client
+
+```{python q2}
+pd.read_sql("""
+    SELECT c.customer_state, COUNT(*) AS n_orders
+    FROM orders o
+    JOIN customers c ON c.customer_id = o.customer_id
+    GROUP BY c.customer_state
+    ORDER BY n_orders DESC
+    LIMIT 5;
+""", engine)
+```
+
+### 3. JOIN multi-tables + agrégation — revenu par catégorie de produit
+
+```{python q3}
+pd.read_sql("""
+    SELECT t.product_category_name_english AS category,
+           COUNT(DISTINCT oi.order_id) AS n_orders,
+           ROUND(SUM(oi.price)::numeric, 2) AS total_revenue
+    FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id
+    JOIN product_category_name_translation t ON t.product_category_name = p.product_category_name
+    GROUP BY t.product_category_name_english
+    ORDER BY total_revenue DESC
+    LIMIT 5;
+""", engine)
+```
+
+### 4. HAVING — vendeurs avec plus de 100 articles vendus
+
+```{python q4}
+pd.read_sql("""
+    SELECT s.seller_id, s.seller_state, COUNT(oi.order_id) AS n_items_sold
+    FROM order_items oi
+    JOIN sellers s ON s.seller_id = oi.seller_id
+    GROUP BY s.seller_id, s.seller_state
+    HAVING COUNT(oi.order_id) > 100
+    ORDER BY n_items_sold DESC
+    LIMIT 5;
+""", engine)
+```
+
+### 5. Sous-requêtes — produits jamais commandés
+
+```{python q5}
+pd.read_sql("""
+    SELECT COUNT(*) AS n_products_never_ordered
+    FROM products p
+    WHERE p.product_id NOT IN (SELECT DISTINCT product_id FROM order_items);
+""", engine)
+```
+
+### 6. Fonctions de fenêtrage — clients réguliers (ROW_NUMBER)
+
+```{python q6}
+pd.read_sql("""
+    SELECT COUNT(*) AS n_repeat_customers FROM (
+        SELECT c.customer_unique_id
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        GROUP BY c.customer_unique_id
+        HAVING COUNT(*) > 1
+    ) t;
+""", engine)
+```
+
+### 7. CTE — délai moyen de livraison par état
+
+```{python q7}
+pd.read_sql("""
+    WITH delivery_delay AS (
+        SELECT o.order_id, c.customer_state,
+               o.order_delivered_customer_date - o.order_estimated_delivery_date AS delay
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        WHERE o.order_status = 'delivered'
+          AND o.order_delivered_customer_date IS NOT NULL
+    )
+    SELECT customer_state,
+           ROUND(AVG(EXTRACT(EPOCH FROM delay) / 86400)::numeric, 1) AS avg_delay_days,
+           COUNT(*) AS n_orders
+    FROM delivery_delay
+    GROUP BY customer_state
+    ORDER BY avg_delay_days DESC
+    LIMIT 5;
+""", engine)
+```
+
+### 8. CASE WHEN — répartition avance/retard des livraisons
+
+```{python q8a}
+pd.read_sql("""
+    SELECT
+        CASE
+            WHEN order_delivered_customer_date <= order_estimated_delivery_date - INTERVAL '3 days'
+                THEN '1. Bien en avance'
+            WHEN order_delivered_customer_date <= order_estimated_delivery_date
+                THEN '2. A l''heure'
+            WHEN order_delivered_customer_date <= order_estimated_delivery_date + INTERVAL '7 days'
+                THEN '3. Retard leger'
+            ELSE '4. Retard important'
+        END AS delivery_bucket,
+        COUNT(*) AS n_orders
+    FROM orders
+    WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL
+    GROUP BY delivery_bucket
+    ORDER BY delivery_bucket;
+""", engine)
+```
+
+**CASE WHEN — comptage conditionnel (pivot sans PIVOT) par mode de paiement**
+
+```{python q8b}
+pd.read_sql("""
+    SELECT
+        SUM(CASE WHEN payment_type = 'credit_card' THEN 1 ELSE 0 END) AS n_credit_card,
+        SUM(CASE WHEN payment_type = 'boleto' THEN 1 ELSE 0 END) AS n_boleto,
+        SUM(CASE WHEN payment_type = 'voucher' THEN 1 ELSE 0 END) AS n_voucher,
+        SUM(CASE WHEN payment_type = 'debit_card' THEN 1 ELSE 0 END) AS n_debit_card,
+        ROUND(AVG(CASE WHEN payment_type = 'credit_card' THEN payment_installments END), 1)
+            AS avg_installments_credit_card
+    FROM order_payments;
+""", engine)
+```
+
+### 9. Index & performance — avant/après sur `geolocation` (1M lignes)
+
+```{python q9a}
+pd.read_sql("""
+    EXPLAIN ANALYZE
+    SELECT COUNT(*) FROM geolocation WHERE geolocation_city = 'sao paulo';
+""", engine)
+```
+
+```{python q9b}
+from sqlalchemy import text
+
+with engine.begin() as conn:
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS idx_geolocation_city "
+        "ON geolocation(geolocation_city);"
+    ))
+
+pd.read_sql("""
+    EXPLAIN ANALYZE
+    SELECT COUNT(*) FROM geolocation WHERE geolocation_city = 'sao paulo';
+""", engine)
+```
+
+### 10. Vues & UNION — synthèse client et commandes à problème
+
+```{python q10a}
+with engine.begin() as conn:
+    conn.execute(text("""
+        CREATE OR REPLACE VIEW customer_order_summary AS
+        SELECT o.customer_id, c.customer_state,
+               COUNT(DISTINCT o.order_id) AS n_orders,
+               ROUND(SUM(oi.price + oi.freight_value)::numeric, 2) AS total_spend
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        JOIN order_items oi ON oi.order_id = o.order_id
+        GROUP BY o.customer_id, c.customer_state;
+    """))
+
+pd.read_sql("SELECT * FROM customer_order_summary ORDER BY total_spend DESC LIMIT 5;", engine)
+```
+
+```{python q10b}
+n_union = pd.read_sql("""
+    SELECT COUNT(*) AS n FROM (
+        SELECT order_id FROM orders
+        WHERE order_status = 'delivered'
+          AND order_delivered_customer_date > order_estimated_delivery_date
+        UNION
+        SELECT order_id FROM order_reviews WHERE review_score = 1
+    ) t;
+""", engine)["n"][0]
+
+n_union_all = pd.read_sql("""
+    SELECT COUNT(*) AS n FROM (
+        SELECT order_id FROM orders
+        WHERE order_status = 'delivered'
+          AND order_delivered_customer_date > order_estimated_delivery_date
+        UNION ALL
+        SELECT order_id FROM order_reviews WHERE review_score = 1
+    ) t;
+""", engine)["n"][0]
+
+print(f"UNION (dedoublonne): {n_union}")
+print(f"UNION ALL (avec doublons): {n_union_all}")
+print(f"Commandes en retard ET notees 1 etoile: {n_union_all - n_union}")
+```
+
+---
+
+# Partie 2 — Explications pour un·e data analyst débutant·e
+
+## 2.1 WHERE vs HAVING
+
+`WHERE` filtre les **lignes brutes**, avant tout regroupement. `HAVING` filtre
+les **groupes**, après le `GROUP BY` — c'est pour ça qu'on ne peut pas écrire
+`WHERE COUNT(*) > 100`, mais bien `HAVING COUNT(*) > 100`. Règle simple :
+si la condition porte sur une fonction d'agrégation (`COUNT`, `SUM`, `AVG`...),
+c'est `HAVING`.
+
+## 2.2 JOIN : assembler les tables
+
+Le dataset Olist est **normalisé** en 9 tables liées par des clés (une
+commande dans `orders`, ses articles dans `order_items`, le client dans
+`customers`, etc.). `JOIN` reconstitue l'information complète en reliant ces
+tables sur leurs clés communes — c'est l'équivalent SQL d'un `merge` pandas.
+
+## 2.3 Sous-requêtes : une requête dans une requête
+
+Une sous-requête calcule un résultat intermédiaire utilisé par la requête
+principale — ici, la liste des `product_id` déjà commandés, pour ensuite
+compter ceux qui n'y figurent **pas** (`NOT IN`, un anti-join). Utile quand la
+question se pose naturellement en deux temps : "d'abord calcule X, puis
+compare-le à Y."
+
+## 2.4 Fonctions de fenêtrage : agréger sans perdre le détail
+
+Contrairement à `GROUP BY` qui **réduit** les lignes (une ligne par groupe),
+une fonction de fenêtrage (`RANK()`, `ROW_NUMBER()`, `SUM() OVER (...)`)
+**garde** une ligne par enregistrement tout en ajoutant une colonne calculée
+sur un groupe de lignes ("la fenêtre", définie par `PARTITION BY`). C'est ce
+qui permet ici de numéroter les commandes de chaque client dans l'ordre
+chronologique sans perdre le détail commande par commande.
+
+## 2.5 CTE (`WITH ... AS`) : nommer une étape intermédiaire
+
+Une CTE donne un nom à une sous-requête pour la réutiliser plus loin dans la
+même requête, sans la réécrire. Ici, `delivery_delay` calcule le délai
+(retard/avance) **une seule fois par commande**, puis la requête principale
+n'a plus qu'à faire la moyenne par état — plus lisible qu'une sous-requête
+imbriquée, et souvent plus facile à déboguer étape par étape.
+
+## 2.6 CASE WHEN : la logique conditionnelle en SQL
+
+`CASE WHEN` sert à deux usages très différents, illustrés ici :
+
+- **Catégoriser** (bucketing) : transformer une valeur continue (le délai en
+  jours) en catégories lisibles ("Bien en avance", "Retard important"...).
+  Les conditions sont évaluées **dans l'ordre** et la première qui correspond
+  gagne — d'où l'importance de bien ordonner les `WHEN`.
+- **Compter/agréger sous condition** (pivot manuel) : `SUM(CASE WHEN
+  condition THEN 1 ELSE 0 END)` compte les lignes qui remplissent une
+  condition, ce qui permet de transformer des **valeurs de lignes** (les 4
+  types de paiement) en **colonnes** — PostgreSQL n'a pas d'instruction
+  `PIVOT` native contrairement à d'autres SGBD, donc cette technique est le
+  standard de facto.
+
+## 2.7 EXPLAIN ANALYZE : lire le plan d'une requête
+
+`EXPLAIN ANALYZE` exécute réellement la requête et affiche le plan **avec les
+temps mesurés** (contrairement à `EXPLAIN` seul, qui n'est qu'une estimation).
+Trois éléments à repérer :
+
+- **Le type de scan** : `Seq Scan` (lit toute la table), `Index Scan` ou
+  `Index Only Scan` (utilise l'index), `Bitmap Heap Scan` (hybride).
+- **`Rows Removed by Filter`** : combien de lignes ont été lues puis rejetées —
+  un gros chiffre ici indique qu'un index pourrait aider.
+- **`Execution Time`** : le temps réel, pas une estimation.
+
+Un index accélère la **lecture d'une tranche filtrée** d'une table, au prix
+d'un espace disque supplémentaire et d'un léger surcoût à chaque écriture
+(`INSERT`/`UPDATE`). Ce n'est donc pas gratuit : indexer une colonne rarement
+filtrée, ou une table majoritairement écrite, peut faire plus de mal que de
+bien.
+
+## 2.8 Vues : nommer une requête, pas dupliquer des données
+
+Une `VIEW` ne stocke aucune donnée — c'est une requête sauvegardée sous un
+nom, ré-exécutée à chaque fois qu'on la consulte. Elle sert à éviter de
+récrire la même jointure complexe partout, et donne un vocabulaire métier
+("chaque client et ce qu'il a dépensé") plutôt qu'une suite de `JOIN`. Une
+`MATERIALIZED VIEW` (non couverte ici) stockerait le résultat en dur, à
+rafraîchir manuellement — utile si la requête sous-jacente est lente et que
+les données changent peu.
+
+## 2.9 UNION vs UNION ALL
+
+Les deux empilent les résultats de plusieurs `SELECT` ayant les mêmes
+colonnes. `UNION` élimine les doublons (donc trie et compare chaque ligne —
+plus coûteux), `UNION ALL` garde tout sans comparer (plus rapide). Ici, la
+différence entre les deux compteurs (`UNION ALL − UNION`) donne directement
+le nombre de commandes qui apparaissent dans **les deux** sous-requêtes — un
+moyen simple de mesurer un recoupement entre deux critères sans écrire une
+troisième requête.
+
+## 2.10 Pourquoi pousser le calcul en SQL plutôt qu'en pandas
+
+Le bonus du notebook compare le même `GROUP BY` fait en pandas (après avoir
+chargé tout le CSV) et en SQL (calculé directement par PostgreSQL). Sur ~1M
+lignes l'écart reste modeste, mais l'avantage de SQL grandit avec : la taille
+des données, la présence d'index, et surtout quand seule une **tranche
+filtrée** de la table est nécessaire — SQL ne charge jamais les lignes qu'il
+ne retourne pas, contrairement à pandas qui doit d'abord tout lire.
+
+## 2.11 Limites à garder en tête
+
+- Les résultats ci-dessus portent sur l'ensemble du dataset Olist (2016-2018),
+  sans segmentation temporelle plus fine — une vraie analyse business
+  découperait probablement par trimestre ou par catégorie.
+- Le seuil de bucketing en §2.6 (3 jours d'avance, 7 jours de retard) est
+  arbitraire, choisi pour l'exercice — un vrai projet définirait ces bornes
+  avec l'équipe logistique.

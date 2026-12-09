@@ -1,0 +1,205 @@
+---
+title: "Rapport : Analyse business Olist — Valeur des clients récurrents"
+author: "Généré automatiquement"
+date: "`r format(Sys.time(), '%Y-%m-%d %H:%M:%S')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    theme: readable
+    mathjax: null
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+library(reticulate)
+use_python(normalizePath(file.path("..", ".venv", "Scripts", "python.exe")), required = TRUE)
+```
+
+## Résumé pour un lecteur pressé
+
+Quatrième et dernière question business de cette série : **qui sont les
+clients qui commandent plusieurs fois, et quel est leur poids dans le chiffre
+d'affaires ?** L'hypothèse classique (règle des 80/20 : une minorité de
+clients fidèles génère l'essentiel du CA) **ne se vérifie pas** sur Olist —
+seulement **3,0%** des clients sont récurrents, et ils ne pèsent que **5,6%**
+du chiffre d'affaires. Leur panier moyen par commande est même **inférieur**
+à celui des clients uniques ; ce qui les rend plus précieux, c'est
+uniquement la fréquence d'achat, pas le montant dépensé.
+
+Tous les résultats ci-dessous sont **recalculés en direct** au moment du
+"knit", à partir de `notebooks/08_olist_repeat_customer_value.ipynb`.
+
+---
+
+# Partie 1 — Méthodologie et reproduction live
+
+## 1.1 Cadrage de la question
+
+**Piège Olist important** : `customer_id` est unique **par commande**, la
+vraie personne est identifiée par `customer_unique_id` (découvert dans le
+notebook SQL 04, section fonctions de fenêtrage). Toute cette analyse utilise
+`customer_unique_id` — sinon aucun client "récurrent" n'existerait par
+construction.
+
+## 1.2 Combien de clients sont réellement récurrents ?
+
+```{python py-setup}
+import sys
+sys.path.append("..")
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from src.db import get_engine
+
+plt.style.use("seaborn-v0_8-whitegrid")
+sns.set_palette("Set2")
+
+engine = get_engine()
+
+distribution = pd.read_sql("""
+    WITH customer_orders AS (
+        SELECT c.customer_unique_id, o.order_id
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        WHERE o.order_status = 'delivered'
+    )
+    SELECT customer_unique_id, COUNT(*) AS n_orders
+    FROM customer_orders
+    GROUP BY customer_unique_id;
+""", engine)
+
+print(distribution["n_orders"].value_counts().sort_index())
+
+n_total = len(distribution)
+n_repeat = (distribution["n_orders"] > 1).sum()
+print(f"\n{n_repeat} clients recurrents sur {n_total} ({100*n_repeat/n_total:.1f}%)")
+```
+
+## 1.3 Poids dans le chiffre d'affaires
+
+```{python py-segments}
+segments = pd.read_sql("""
+    WITH customer_orders AS (
+        SELECT c.customer_unique_id, o.order_id
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        WHERE o.order_status = 'delivered'
+    ),
+    customer_counts AS (
+        SELECT customer_unique_id, COUNT(*) AS n_orders
+        FROM customer_orders
+        GROUP BY customer_unique_id
+    ),
+    order_value AS (
+        SELECT o.order_id, c.customer_unique_id,
+               SUM(oi.price + oi.freight_value) AS order_total
+        FROM orders o
+        JOIN customers c ON c.customer_id = o.customer_id
+        JOIN order_items oi ON oi.order_id = o.order_id
+        WHERE o.order_status = 'delivered'
+        GROUP BY o.order_id, c.customer_unique_id
+    ),
+    per_customer AS (
+        SELECT ov.customer_unique_id, cc.n_orders, SUM(ov.order_total) AS lifetime_value
+        FROM order_value ov
+        JOIN customer_counts cc ON cc.customer_unique_id = ov.customer_unique_id
+        GROUP BY ov.customer_unique_id, cc.n_orders
+    )
+    SELECT
+        CASE WHEN n_orders = 1 THEN 'Client unique' ELSE 'Client recurrent' END AS segment,
+        COUNT(*) AS n_customers,
+        ROUND(SUM(lifetime_value)::numeric, 2) AS total_revenue,
+        ROUND(AVG(lifetime_value)::numeric, 2) AS avg_lifetime_value,
+        ROUND(AVG(lifetime_value / n_orders)::numeric, 2) AS avg_order_value,
+        ROUND(AVG(n_orders)::numeric, 2) AS avg_n_orders
+    FROM per_customer
+    GROUP BY segment;
+""", engine)
+
+segments["pct_customers"] = round(100 * segments["n_customers"] / segments["n_customers"].sum(), 1)
+segments["pct_revenue"] = round(100 * segments["total_revenue"] / segments["total_revenue"].sum(), 1)
+segments
+```
+
+## 1.4 Visualisation
+
+```{python py-plot, fig.width=13, fig.height=5.5}
+fig, axes = plt.subplots(1, 2, figsize=(13, 5.5))
+
+x = ["Part des clients", "Part du CA"]
+unique_vals = [segments.loc[segments["segment"] == "Client unique", "pct_customers"].iloc[0],
+               segments.loc[segments["segment"] == "Client unique", "pct_revenue"].iloc[0]]
+repeat_vals = [segments.loc[segments["segment"] == "Client recurrent", "pct_customers"].iloc[0],
+               segments.loc[segments["segment"] == "Client recurrent", "pct_revenue"].iloc[0]]
+
+axes[0].bar(x, unique_vals, label="Client unique", color="#a8dadc")
+axes[0].bar(x, repeat_vals, bottom=unique_vals, label="Client recurrent", color="#e63946")
+axes[0].set_ylabel("%")
+axes[0].set_title("Clients recurrents: 3% des clients,\nseulement 5.6% du CA", fontsize=12, fontweight="bold")
+axes[0].legend()
+for i, (u, r) in enumerate(zip(unique_vals, repeat_vals)):
+    axes[0].text(i, u + r + 1, f"{r:.1f}%", ha="center", fontsize=10, fontweight="bold", color="#e63946")
+
+metrics = ["avg_order_value", "avg_lifetime_value"]
+labels = ["Panier moyen\n(par commande)", "Valeur moyenne\n(par client, cumulee)"]
+x_pos = range(len(metrics))
+width = 0.35
+
+unique_m = [segments.loc[segments["segment"] == "Client unique", m].iloc[0] for m in metrics]
+repeat_m = [segments.loc[segments["segment"] == "Client recurrent", m].iloc[0] for m in metrics]
+
+axes[1].bar([p - width/2 for p in x_pos], unique_m, width, label="Client unique", color="#a8dadc")
+axes[1].bar([p + width/2 for p in x_pos], repeat_m, width, label="Client recurrent", color="#e63946")
+axes[1].set_xticks(list(x_pos))
+axes[1].set_xticklabels(labels)
+axes[1].set_ylabel("R$")
+axes[1].set_title("Panier similaire, mais valeur totale\nplus elevee (frequence, pas montant)", fontsize=12, fontweight="bold")
+axes[1].legend()
+for i, (u, r) in enumerate(zip(unique_m, repeat_m)):
+    axes[1].text(i - width/2, u + 3, f"{u:.0f}", ha="center", fontsize=9)
+    axes[1].text(i + width/2, r + 3, f"{r:.0f}", ha="center", fontsize=9)
+
+plt.tight_layout()
+fig
+```
+
+---
+
+# Partie 2 — Interprétation
+
+## 2.1 L'hypothèse 80/20 ne se vérifie pas
+
+Attendu : une minorité de clients fidèles génère une part disproportionnée
+du CA, avec un panier plus élevé. Observé : les clients récurrents (3,0% des
+clients) ne génèrent que 5,6% du CA — à peine plus que leur poids en nombre
+— et leur panier moyen (145,95 R\$) est même **inférieur** à celui des
+clients uniques (160,73 R\$).
+
+## 2.2 D'où vient quand même leur valeur supérieure par tête
+
+Un client récurrent vaut en moyenne ~1,9x plus qu'un client unique
+(308,53 R\$ vs 160,73 R\$ de valeur cumulée) — mais uniquement parce qu'il
+commande ~2,11 fois en moyenne, pas parce qu'il dépense plus à chaque achat.
+**Fréquence, pas montant.** Et la fréquence elle-même est faible : 91,9% des
+clients récurrents n'ont commandé que 2 fois ; au-delà de 3 commandes, il ne
+reste presque personne.
+
+## 2.3 Implication business
+
+Sur Olist, augmenter le panier moyen des clients fidèles n'est probablement
+pas le levier le plus efficace — l'enjeu est de **faire revenir** les
+clients (programme de fidélité, relance post-achat), pas de les faire
+dépenser plus à chaque commande.
+
+## 2.4 Limites
+
+- Fenêtre temporelle du dataset limitée (2016-2018) : des clients "uniques"
+  ici auraient pu recommander plus tard, hors période observée — le vrai
+  taux de fidélité à long terme est probablement sous-estimé.
+- Olist est une marketplace multi-vendeurs : la fidélité mesurée est à la
+  **plateforme**, pas à un vendeur particulier — un client "récurrent" a pu
+  acheter deux fois chez deux vendeurs sans aucun lien entre les deux achats.
